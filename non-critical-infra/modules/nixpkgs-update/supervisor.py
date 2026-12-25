@@ -40,9 +40,8 @@ Tasks are distributed to workers using a priority-tiered fair scheduler:
     whose exact (attr_path, payload) has not yet been attempted) are
     dispatched ahead of periodic polls.
   * Tier 2: Periodic updatescript polls and eligible versioned retries, with
-    a fair-share reservation (1 in every 5 dispatches under Tier 1 load) so
-    updatescript never starves, and versioned tie-breaking so versioned
-    fetchers beat updatescript regardless of fetcher_id.
+    two slots per ten dispatches reserved for polls and one for eligible
+    retries. Outside reservations, versioned fetchers win ties over polls.
   * Exact-signature exponential backoff: When a non-updatescript
     (attr_path, payload) exits non-zero, retries back off exponentially
     (10d -> 20d -> 40d -> capped at 60d). A new/changed payload for the
@@ -51,8 +50,11 @@ Tasks are distributed to workers using a priority-tiered fair scheduler:
 The worker socket is a Unix stream socket that uses a line-based
 protocol for communication. The following commands are expected:
 
-    READY
-    DONE <attribute_path> <exit_code>
+    READY2 <request_id>
+    DONE2 <completed_dispatch_id> <exit_code> <request_id>
+
+The worker generates a unique request ID and reuses it until it receives
+a reply. On a JOB response that ID becomes the job's dispatch ID.
 
 The possible responses to either command are:
 
@@ -60,10 +62,10 @@ The possible responses to either command are:
     JOB <attribute_path> <rest_of_line>
 
 When a worker receives NOJOBS, it is expected to wait some period of
-time before asking for jobs again (with READY).
+time before asking for jobs again (with a new READY2 request).
 
 When a worker receives JOB, it is expected to complete that job and
-then send a new DONE request to get the next job.
+then send a new DONE2 request to get the next job.
 
 This code has a unit test suite in supervisor_test.py.
 """
@@ -78,8 +80,10 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Generator, Iterable
+from enum import Enum
 from typing import (
     Concatenate,
+    NamedTuple,
     ParamSpec,
     Protocol,
     TextIO,
@@ -111,21 +115,33 @@ CurMethod = Callable[Concatenate[S, sqlite3.Cursor, P], T]
 WrappedCurMethod = Wrapped[CurMethod[S, P, T], Callable[P, T]]
 
 
-READY = b"READY\n"
-DONE = b"DONE "
 JOB = b"JOB "
 NOJOBS = b"NOJOBS\n"
 
 UPDATESCRIPT_FETCHER = "updatescript"
-# Reserve 1 in every 5 dispatches (after 4 consecutive Tier 1 dispatches) for
-# updatescript whenever Tier 1 is non-empty, preventing updatescript starvation.
-UPDATESCRIPT_RESERVE_INTERVAL = 4
-# Bounded exponential backoff for repeated identical non-updatescript failures:
-# 10d -> 20d -> 40d -> capped at 60d so transient upstream fixes still recover.
 BACKOFF_BASE_SECONDS = 10 * 86400
 BACKOFF_MAX_SECONDS = 60 * 86400
-# If a worker dies without sending DONE, allow another attempt after 12 hours.
-IN_FLIGHT_EXCLUSION_SECONDS = 43200
+IN_FLIGHT_EXCLUSION_SECONDS = 12 * 3600
+
+
+class Tier(Enum):
+    FRESH = ("q.is_updatescript = 0 AND q.is_attempted = 0", "last_started")
+    POLL = ("q.is_updatescript = 1", "last_started")
+    RETRY = (
+        "q.is_updatescript = 0 AND q.is_attempted = 1 AND q.ready_at <= :now",
+        "ready_at",
+    )
+
+
+class Candidate(NamedTuple):
+    fetcher_id: int
+    attr_path: str
+    payload: str
+    ready: int | None
+    jitter: int
+
+    def sort_key(self) -> tuple[bool, int, int, str]:
+        return self.ready is not None, self.ready or 0, self.jitter, self.attr_path
 
 
 def compute_backoff_seconds(fail_count: int) -> int:
@@ -152,17 +168,11 @@ class Storage:
     """
     Abstracts over the database that stores the supervisor state.
 
-    This state comprises `fetcher_runs`, `queue`, `log`, `fetchers`,
-    `payload_history`, and `scheduler_state`. The `fetcher_runs` table is
-    a record of the distinct fetcher files captured in the database. The
-    `log` table stores the times, exit code, and last dispatched payload
-    associated with each attribute path. The `payload_history` table tracks
-    exact `(attr_path, payload)` attempt/failure streaks and backoff
-    deadlines for non-updatescript candidates. The `queue` table stores
-    fetcher file entries along with denormalized scheduling columns
-    (`last_started`, `is_updatescript`, `is_attempted`, `next_retry_at`,
-    `ready_at`) maintained by triggers and `enqueue`/`finish` so partial
-    indexes keep `dequeue` sub-linear.
+    Each fetcher file contributes a run and its queue entries. Partial
+    indexes cover only the newest entry per fetcher and attribute path.
+    The log records the latest start and outcome for each path. Dispatches
+    retain the exact inputs of live jobs independently of file replacement.
+    Payload history tracks completed versioned attempts and their deadlines.
     """
 
     def __init__(self, conn: sqlite3.Connection):
@@ -371,142 +381,147 @@ class Storage:
                 COMMIT;
                 """
             )
-        if user_version < 3 <= version:
-            # Additive zero-data-loss migration for priority-tiered fair
-            # scheduling and exact-signature exponential backoff.
-            cur.executescript(
-                """
-                BEGIN;
+        if version >= 3 and user_version <= 3:
+            # v2 always writes user_version = 2 on startup, even after a
+            # rollback. Detect the physical schema before adding any columns.
+            tables = {
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_schema WHERE type = 'table'"
+                )
+            }
+            if "dispatches" not in tables or user_version < 3:
+                self._upgrade_scheduler(cur, tables)
+        elif user_version < version:
+            cur.execute(f"PRAGMA user_version = {version}")
 
-                ALTER TABLE `queue`
-                ADD COLUMN `is_updatescript` `integer` NOT NULL DEFAULT 0;
+    @staticmethod
+    def _upgrade_scheduler(cur: sqlite3.Cursor, tables: set[str]) -> None:
+        # Keep log compatible with v2's unqualified SELECT payload FROM
+        # queue JOIN log. Dispatch identity and its exact input live separately.
+        additions = ""
+        if "payload_history" not in tables:
+            additions = """
+                ALTER TABLE queue ADD COLUMN is_updatescript INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE queue ADD COLUMN is_attempted INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE queue ADD COLUMN ready_at INTEGER NOT NULL DEFAULT 0;
 
-                ALTER TABLE `queue`
-                ADD COLUMN `is_attempted` `integer` NOT NULL DEFAULT 0;
-
-                ALTER TABLE `queue`
-                ADD COLUMN `next_retry_at` `integer` NOT NULL DEFAULT 0;
-
-                ALTER TABLE `queue`
-                ADD COLUMN `ready_at` `integer` NOT NULL DEFAULT 0;
-
-                UPDATE `queue`
-                SET
-                    `is_updatescript` = CASE
-                        WHEN `fetcher_id` = (
-                            SELECT `fetcher_id`
-                            FROM `fetchers`
-                            WHERE `name` = 'updatescript'
-                        ) THEN 1
-                        ELSE 0
-                    END,
-                    `ready_at` = COALESCE(`last_started`, 0);
-
-                ALTER TABLE `log` ADD COLUMN `payload` `text`;
-                ALTER TABLE `log` ADD COLUMN `is_updatescript` `integer`;
-
-                CREATE TABLE `payload_history` (
-                    `attr_path` `text` NOT NULL,
-                    `payload` `text` NOT NULL,
-                    `last_finished` `integer` NOT NULL,
-                    `last_exit_code` `integer` NOT NULL,
-                    `fail_count` `integer` NOT NULL DEFAULT 0,
-                    `next_retry_at` `integer` NOT NULL DEFAULT 0,
-                    PRIMARY KEY (`attr_path`, `payload`)
+                CREATE TABLE payload_history (
+                    attr_path TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    fetcher TEXT,
+                    last_finished INTEGER NOT NULL,
+                    last_exit_code INTEGER NOT NULL,
+                    fail_count INTEGER NOT NULL,
+                    next_retry_at INTEGER NOT NULL,
+                    PRIMARY KEY (attr_path, payload)
                 ) STRICT, WITHOUT ROWID;
 
-                CREATE TABLE `scheduler_state` (
-                    `id` `integer` PRIMARY KEY CHECK (`id` = 1),
-                    `tier1_streak` `integer` NOT NULL DEFAULT 0
+                CREATE TABLE scheduler_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    slot INTEGER NOT NULL
                 ) STRICT, WITHOUT ROWID;
-
-                INSERT INTO `scheduler_state` (`id`, `tier1_streak`)
-                VALUES (1, 0);
-
-                DROP TRIGGER `queue_insert_started`;
-                DROP TRIGGER `log_insert_started`;
-                DROP TRIGGER `log_update_started`;
-
-                CREATE TRIGGER `queue_insert_started`
-                AFTER INSERT
-                ON `queue`
-                BEGIN
-                    UPDATE `queue` SET
-                        `last_started` = `started`,
-                        `ready_at` = MAX(`started`, `queue`.`next_retry_at`)
-                    FROM `log`
-                    WHERE
-                        `log`.`attr_path` = NEW.`attr_path` AND
-                        `queue`.`rowid` = NEW.`rowid`;
-                END;
-
-                CREATE TRIGGER `log_insert_started`
-                AFTER INSERT
-                ON `log`
-                BEGIN
-                    UPDATE `queue` SET
-                        `last_started` = NEW.`started`,
-                        `ready_at` = MAX(NEW.`started`, `next_retry_at`)
-                    WHERE `queue`.`attr_path` = NEW.`attr_path`;
-                END;
-
-                CREATE TRIGGER `log_update_started`
-                AFTER UPDATE OF `started`
-                ON `log`
-                BEGIN
-                    UPDATE `queue` SET
-                        `last_started` = NEW.`started`,
-                        `ready_at` = MAX(NEW.`started`, `next_retry_at`)
-                    WHERE `queue`.`attr_path` = NEW.`attr_path`;
-                END;
-
-                DROP INDEX `queue_order_index`;
-
-                CREATE INDEX `queue_fetcher_attr_run_index`
-                ON `queue` (
-                    `fetcher_id`,
-                    `attr_path`,
-                    `fetcher_run_started` DESC
+                INSERT INTO scheduler_state VALUES (1, 0);
+            """
+        elif "dispatches" not in tables:
+            # Upgrade databases created by the first v3 implementation.
+            additions = """
+                ALTER TABLE log RENAME COLUMN payload TO job_payload;
+                ALTER TABLE payload_history ADD COLUMN fetcher TEXT;
+                ALTER TABLE scheduler_state RENAME COLUMN tier1_streak TO slot;
+                DROP INDEX queue_tier1_index;
+                DROP INDEX queue_tier2_versioned_index;
+                DROP INDEX queue_updatescript_index;
+                CREATE INDEX queue_order_index ON queue(
+                    last_started, order_jitter, attr_path, fetcher_id, fetcher_run_started DESC
                 );
 
-                CREATE INDEX `queue_tier1_index`
-                ON `queue` (
-                    `last_started` ASC,
-                    `order_jitter`,
-                    `attr_path`,
-                    `fetcher_id`,
-                    `fetcher_run_started` DESC
-                )
-                WHERE `is_dequeued` = 0 AND `is_updatescript` = 0 AND `is_attempted` = 0;
+                -- The draft triggers also advanced a retry's deadline when
+                -- another fetcher ran for the same path. Restore v2 semantics.
+                DROP TRIGGER queue_insert_started;
+                DROP TRIGGER log_insert_started;
+                DROP TRIGGER log_update_started;
+                CREATE TRIGGER queue_insert_started AFTER INSERT ON queue BEGIN
+                    UPDATE queue SET last_started = started FROM log
+                    WHERE log.attr_path = NEW.attr_path AND queue.rowid = NEW.rowid;
+                END;
+                CREATE TRIGGER log_insert_started AFTER INSERT ON log BEGIN
+                    UPDATE queue SET last_started = NEW.started WHERE attr_path = NEW.attr_path;
+                END;
+                CREATE TRIGGER log_update_started AFTER UPDATE OF started ON log BEGIN
+                    UPDATE queue SET last_started = NEW.started WHERE attr_path = NEW.attr_path;
+                END;
+            """
 
-                CREATE INDEX `queue_tier2_versioned_index`
-                ON `queue` (
-                    `ready_at` ASC,
-                    `order_jitter`,
-                    `attr_path`,
-                    `fetcher_id`,
-                    `fetcher_run_started` DESC
-                )
-                WHERE `is_dequeued` = 0 AND `is_updatescript` = 0 AND `is_attempted` = 1;
+        if "dispatches" not in tables:
+            additions += """
+                CREATE TABLE dispatches (
+                    attr_path TEXT PRIMARY KEY REFERENCES log(attr_path) ON DELETE CASCADE,
+                    dispatch_id TEXT NOT NULL UNIQUE,
+                    fetcher TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                ) STRICT, WITHOUT ROWID;
+                CREATE TRIGGER expire_dispatch AFTER UPDATE OF started ON log
+                BEGIN
+                    DELETE FROM dispatches WHERE attr_path = NEW.attr_path;
+                END;
 
-                CREATE INDEX `queue_updatescript_index`
-                ON `queue` (
-                    `last_started` ASC,
-                    `order_jitter`,
-                    `attr_path`,
-                    `fetcher_id`,
-                    `fetcher_run_started` DESC
-                )
-                WHERE `is_dequeued` = 0 AND `is_updatescript` = 1;
+                ALTER TABLE queue ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1;
+                CREATE INDEX IF NOT EXISTS queue_fetcher_attr_run_index
+                    ON queue(fetcher_id, attr_path, fetcher_run_started DESC);
 
-                PRAGMA user_version = 3;
+                -- Keep superseded rows out of all three hot indexes, even
+                -- during overlapping fetches and out-of-order startup scans.
+                CREATE TRIGGER queue_new_run AFTER INSERT ON queue
+                BEGIN
+                    UPDATE queue SET is_current = 0
+                    WHERE fetcher_id = NEW.fetcher_id AND attr_path = NEW.attr_path
+                      AND is_current = 1 AND fetcher_run_started < (
+                          SELECT max(fetcher_run_started) FROM queue
+                          WHERE fetcher_id = NEW.fetcher_id AND attr_path = NEW.attr_path
+                      );
+                END;
+                CREATE TRIGGER queue_restore_run AFTER DELETE ON queue WHEN OLD.is_current = 1
+                BEGIN
+                    UPDATE queue SET is_current = 1 WHERE rowid = (
+                        SELECT rowid FROM queue WHERE fetcher_id = OLD.fetcher_id
+                        AND attr_path = OLD.attr_path ORDER BY fetcher_run_started DESC LIMIT 1
+                    );
+                END;
 
-                COMMIT;
-                """
-            )
-            user_version = 3
-        if user_version < version:
-            cur.execute(f"PRAGMA user_version = {version}")
+                CREATE INDEX queue_tier1_index
+                    ON queue(last_started, order_jitter, attr_path, fetcher_id)
+                    WHERE is_current = 1 AND is_dequeued = 0 AND is_updatescript = 0 AND is_attempted = 0;
+                CREATE INDEX queue_tier2_versioned_index
+                    ON queue(ready_at, order_jitter, attr_path, fetcher_id)
+                    WHERE is_current = 1 AND is_dequeued = 0 AND is_updatescript = 0 AND is_attempted = 1;
+                CREATE INDEX queue_updatescript_index
+                    ON queue(last_started, order_jitter, attr_path, fetcher_id)
+                    WHERE is_current = 1 AND is_dequeued = 0 AND is_updatescript = 1;
+            """
+
+        # Rebuild scheduling fields for legacy writes on every v2 -> v3
+        # transition. A v2 log has no payload, so never infer a failed version
+        # from an attribute's exit code alone.
+        reconcile = """
+            UPDATE queue AS q SET
+                is_current = (q.fetcher_run_started = (
+                    SELECT max(fetcher_run_started) FROM queue
+                    WHERE fetcher_id = q.fetcher_id AND attr_path = q.attr_path
+                )),
+                is_updatescript = (f.name = 'updatescript'),
+                is_attempted = 0,
+                ready_at = 0
+            FROM fetchers AS f WHERE q.fetcher_id = f.fetcher_id;
+
+            UPDATE queue AS q SET
+                is_attempted = 1, ready_at = max(h.last_finished, h.next_retry_at)
+            FROM payload_history AS h
+            WHERE q.attr_path = h.attr_path AND q.payload = h.payload AND q.is_updatescript = 0;
+            PRAGMA user_version = 3;
+            COMMIT;
+        """
+        cur.executescript("BEGIN IMMEDIATE;\n" + additions + reconcile)
 
     @_cursor_method
     def get_fetcher_runs(self, cur: sqlite3.Cursor) -> dict[tuple[str, int], bool]:
@@ -577,322 +592,223 @@ class Storage:
         files shouldn't contain more than one line for a given attribute
         path, but if they do, the later line overwrites the earlier one.
         """
-        is_updatescript = 1 if fetcher == UPDATESCRIPT_FETCHER else 0
         cur.executemany(
             """
-            INSERT INTO `queue` (
-                `fetcher_id`,
-                `fetcher_run_started`,
-                `attr_path`,
-                `payload`,
-                `order_jitter`,
-                `is_updatescript`,
-                `is_attempted`,
-                `next_retry_at`,
-                `ready_at`
+            INSERT INTO queue (
+                fetcher_id, fetcher_run_started, attr_path, payload, order_jitter,
+                is_updatescript, is_attempted, ready_at
             )
-            SELECT
-                `f`.`fetcher_id`,
-                ?,
-                ?,
-                ?,
-                ?,
-                ?,
-                CASE WHEN ? = 0 AND `ph`.`attr_path` IS NOT NULL THEN 1 ELSE 0 END,
-                CASE WHEN ? = 0 AND `ph`.`next_retry_at` IS NOT NULL THEN `ph`.`next_retry_at` ELSE 0 END,
-                CASE WHEN ? = 0 AND `ph`.`next_retry_at` IS NOT NULL THEN `ph`.`next_retry_at` ELSE 0 END
-            FROM `fetchers` AS `f`
-            LEFT JOIN `payload_history` AS `ph`
-                ON `ph`.`attr_path` = ? AND `ph`.`payload` = ?
-            WHERE `f`.`name` = ?
+            SELECT f.fetcher_id, :run, :attr, :payload, :jitter,
+                   f.name = 'updatescript', h.attr_path IS NOT NULL,
+                   coalesce(max(h.last_finished, h.next_retry_at), 0)
+            FROM fetchers AS f
+            LEFT JOIN payload_history AS h
+                ON f.name != 'updatescript' AND h.attr_path = :attr AND h.payload = :payload
+            WHERE f.name = :fetcher
             ON CONFLICT DO UPDATE SET
-                `payload` = excluded.`payload`,
-                `is_updatescript` = excluded.`is_updatescript`,
-                `is_attempted` = excluded.`is_attempted`,
-                `next_retry_at` = excluded.`next_retry_at`,
-                `ready_at` = MAX(COALESCE(`queue`.`last_started`, 0), excluded.`next_retry_at`)
+                payload = excluded.payload,
+                is_dequeued = CASE WHEN queue.payload != excluded.payload THEN 0 ELSE queue.is_dequeued END,
+                is_attempted = excluded.is_attempted,
+                ready_at = excluded.ready_at
             """,
             (
-                (
-                    run_started,
-                    a,
-                    p,
-                    jitter_hash(a),
-                    is_updatescript,
-                    is_updatescript,
-                    is_updatescript,
-                    is_updatescript,
-                    a,
-                    p,
-                    fetcher,
-                )
-                for a, p in entries
+                {
+                    "run": run_started,
+                    "attr": a,
+                    "payload": p,
+                    "jitter": jitter_hash(a),
+                    "fetcher": fetcher,
+                }
+                # A restart rereads every complete line in the .part file.
+                # Apply only the final payload so an earlier duplicate can't
+                # reset is_dequeued on an otherwise identical replay.
+                for a, p in dict(entries).items()
             ),
         )
 
     @staticmethod
-    def _pick_tier1(
-        cur: sqlite3.Cursor, start_time: int
-    ) -> tuple[int, str, str, int | None, int, int] | None:
+    def _pick(
+        cur: sqlite3.Cursor, start_time: int, tier: Tier, *, offset: int = 0
+    ) -> Candidate | None:
+        # Use literal predicates so SQLite can match the partial indexes.
+        predicate, order = tier.value
         cur.execute(
-            """
-            SELECT
-                `q`.`fetcher_id`,
-                `q`.`attr_path`,
-                `q`.`payload`,
-                `q`.`last_started`,
-                `q`.`order_jitter`,
-                `q`.`is_updatescript`
-            FROM `queue` AS `q`
-            LEFT JOIN `log` AS `l` ON `l`.`attr_path` = `q`.`attr_path`
-            WHERE `q`.`is_dequeued` = 0
-              AND `q`.`is_updatescript` = 0
-              AND `q`.`is_attempted` = 0
-              AND (`l`.`started` IS NULL OR `l`.`finished` IS NOT NULL OR `l`.`started` + ? < ?)
-              AND NOT EXISTS (
-                  SELECT 1 FROM `queue` AS `q2`
-                  WHERE `q2`.`fetcher_id` = `q`.`fetcher_id`
-                    AND `q2`.`attr_path` = `q`.`attr_path`
-                    AND `q2`.`fetcher_run_started` > `q`.`fetcher_run_started`
-              )
-            ORDER BY `q`.`last_started` ASC, `q`.`order_jitter`, `q`.`attr_path`, `q`.`fetcher_id`, `q`.`fetcher_run_started` DESC
-            LIMIT 1
-            """,
-            (IN_FLIGHT_EXCLUSION_SECONDS, start_time),
+            f"""
+            SELECT q.fetcher_id, q.attr_path, q.payload, q.{order}, q.order_jitter
+            FROM queue AS q LEFT JOIN log AS l USING (attr_path)
+            WHERE q.is_current = 1 AND q.is_dequeued = 0 AND {predicate}
+              AND (l.started IS NULL OR l.finished IS NOT NULL OR l.started < :cutoff)
+            ORDER BY q.{order}, q.order_jitter, q.attr_path, q.fetcher_id
+            LIMIT 1 OFFSET :offset
+            """,  # noqa: S608
+            {
+                "cutoff": start_time - IN_FLIGHT_EXCLUSION_SECONDS,
+                "now": start_time,
+                "offset": offset,
+            },
         )
-        return cur.fetchone()
+        row = cur.fetchone()
+        return Candidate(*row) if row else None
 
-    @staticmethod
-    def _pick_tier2_versioned(
-        cur: sqlite3.Cursor, start_time: int
-    ) -> tuple[int, str, str, int | None, int, int] | None:
-        cur.execute(
-            """
-            SELECT
-                `q`.`fetcher_id`,
-                `q`.`attr_path`,
-                `q`.`payload`,
-                `q`.`ready_at`,
-                `q`.`order_jitter`,
-                `q`.`is_updatescript`
-            FROM `queue` AS `q`
-            LEFT JOIN `log` AS `l` ON `l`.`attr_path` = `q`.`attr_path`
-            WHERE `q`.`is_dequeued` = 0
-              AND `q`.`is_updatescript` = 0
-              AND `q`.`is_attempted` = 1
-              AND `q`.`ready_at` <= ?
-              AND (`l`.`started` IS NULL OR `l`.`finished` IS NOT NULL OR `l`.`started` + ? < ?)
-              AND NOT EXISTS (
-                  SELECT 1 FROM `queue` AS `q2`
-                  WHERE `q2`.`fetcher_id` = `q`.`fetcher_id`
-                    AND `q2`.`attr_path` = `q`.`attr_path`
-                    AND `q2`.`fetcher_run_started` > `q`.`fetcher_run_started`
-              )
-            ORDER BY `q`.`ready_at` ASC, `q`.`order_jitter`, `q`.`attr_path`, `q`.`fetcher_id`, `q`.`fetcher_run_started` DESC
-            LIMIT 1
-            """,
-            (start_time, IN_FLIGHT_EXCLUSION_SECONDS, start_time),
-        )
-        return cur.fetchone()
+    def _choose(self, cur: sqlite3.Cursor, now: int, slot: int) -> Candidate | None:
+        # A persistent ten-dispatch cycle. Empty reservations fall through
+        # without wasting a worker. No counter advances on an empty queue.
+        if slot in (4, 9):
+            poll = self._pick(cur, now, Tier.POLL)
+            if poll:
+                # Do not block the oldest retry for another 12 hours. Keep
+                # the poll slot if a different package is available.
+                retry = self._pick(cur, now, Tier.RETRY)
+                if retry and retry.attr_path == poll.attr_path:
+                    poll = self._pick(cur, now, Tier.POLL, offset=1) or retry
+                return poll
+        if slot == 8:
+            retry = self._pick(cur, now, Tier.RETRY)
+            if retry:
+                return retry
+        fresh = self._pick(cur, now, Tier.FRESH)
+        if fresh:
+            return fresh
 
-    @staticmethod
-    def _pick_updatescript(
-        cur: sqlite3.Cursor, start_time: int
-    ) -> tuple[int, str, str, int | None, int, int] | None:
-        cur.execute(
-            """
-            SELECT
-                `q`.`fetcher_id`,
-                `q`.`attr_path`,
-                `q`.`payload`,
-                `q`.`last_started`,
-                `q`.`order_jitter`,
-                `q`.`is_updatescript`
-            FROM `queue` AS `q`
-            LEFT JOIN `log` AS `l` ON `l`.`attr_path` = `q`.`attr_path`
-            WHERE `q`.`is_dequeued` = 0
-              AND `q`.`is_updatescript` = 1
-              AND (`l`.`started` IS NULL OR `l`.`finished` IS NOT NULL OR `l`.`started` + ? < ?)
-              AND NOT EXISTS (
-                  SELECT 1 FROM `queue` AS `q2`
-                  WHERE `q2`.`fetcher_id` = `q`.`fetcher_id`
-                    AND `q2`.`attr_path` = `q`.`attr_path`
-                    AND `q2`.`fetcher_run_started` > `q`.`fetcher_run_started`
-              )
-            ORDER BY `q`.`last_started` ASC, `q`.`order_jitter`, `q`.`attr_path`, `q`.`fetcher_id`, `q`.`fetcher_run_started` DESC
-            LIMIT 1
-            """,
-            (IN_FLIGHT_EXCLUSION_SECONDS, start_time),
-        )
-        return cur.fetchone()
-
-    @staticmethod
-    def _tier2_sort_key(
-        row: tuple[int, str, str, int | None, int, int],
-    ) -> tuple[bool, int, int, str, int, int]:
-        fetcher_id, attr_path, _payload, sort_time, order_jitter, is_updatescript = row
-        # Versioned rows (is_updatescript = 0) win ties over updatescript (1)
-        # regardless of fetcher_id.
-        return (
-            sort_time is not None,
-            0 if sort_time is None else sort_time,
-            order_jitter,
-            attr_path,
-            is_updatescript,
-            fetcher_id,
-        )
+        retry = self._pick(cur, now, Tier.RETRY)
+        poll = self._pick(cur, now, Tier.POLL)
+        if not retry or not poll:
+            return retry or poll
+        # A poll must not jump ahead of its own eligible versioned retry
+        # just because the retry had a cooldown.
+        if retry.attr_path == poll.attr_path or retry.sort_key() <= poll.sort_key():
+            return retry
+        return poll
 
     @_cursor_method(transaction=True)
-    def dequeue(self, cur: sqlite3.Cursor, start_time: int) -> tuple[str, str] | None:
-        """
-        Pull one entry from the top of the queue.
+    def dequeue(
+        self,
+        cur: sqlite3.Cursor,
+        start_time: int,
+        dispatch_id: str,
+        completed: tuple[str, int] | None = None,
+    ) -> tuple[str, str] | None:
+        """Acknowledge the previous job and assign the next in one transaction."""
+        # The worker reuses its request ID when a reply is lost, including
+        # across a supervisor restart. Replay only a still-live assignment.
+        cur.execute(
+            """SELECT d.attr_path, d.payload, l.started FROM dispatches d
+               JOIN log l USING (attr_path) WHERE d.dispatch_id = ?""",
+            (dispatch_id,),
+        )
+        existing = cur.fetchone()
+        if existing:
+            if existing[2] < start_time - IN_FLIGHT_EXCLUSION_SECONDS:
+                return None
+            return existing[0], existing[1]
 
-        Returns a tuple (attribute path, payload), or None if nothing is
-        currently available in the queue. If an entry is dequeued, a log
-        record for this entry will be marked as started as of `start_time`.
+        if completed is not None:
+            previous_id, exit_code = completed
+            if not self.finish.__wrapped__(
+                self, cur, previous_id, start_time, exit_code
+            ):
+                return None
 
-        Scheduling priority:
-        1. Fair-share reservation: after `UPDATESCRIPT_RESERVE_INTERVAL`
-           consecutive Tier 1 dispatches, prefer an eligible updatescript row
-           so periodic polls never starve under Tier 1 bursts.
-        2. Tier 1: fresh/changed non-updatescript rows (`is_attempted = 0`).
-        3. Tier 2: eligible non-updatescript retries (`ready_at <= start_time`)
-           and updatescript polls ordered by recency/readiness, with versioned
-           fetchers winning ties over updatescript regardless of `fetcher_id`.
-
-        Entries for an attribute path with an in-flight job are excluded for
-        12 hours (`IN_FLIGHT_EXCLUSION_SECONDS`) to recover from dead workers.
-        """
-        cur.execute("SELECT `tier1_streak` FROM `scheduler_state` WHERE `id` = 1")
-        state_row = cur.fetchone()
-        tier1_streak = 0 if state_row is None else state_row[0]
-
-        chosen: tuple[int, str, str, int | None, int, int] | None = None
-        new_streak = tier1_streak
-
-        if tier1_streak >= UPDATESCRIPT_RESERVE_INTERVAL:
-            chosen = self._pick_updatescript(cur, start_time)
-            if chosen is not None:
-                new_streak = 0
-
-        if chosen is None:
-            chosen = self._pick_tier1(cur, start_time)
-            if chosen is not None:
-                new_streak = min(tier1_streak + 1, UPDATESCRIPT_RESERVE_INTERVAL)
-
-        if chosen is None:
-            cand_ver = self._pick_tier2_versioned(cur, start_time)
-            cand_us = self._pick_updatescript(cur, start_time)
-            if cand_ver is not None and cand_us is not None:
-                chosen = (
-                    cand_ver
-                    if self._tier2_sort_key(cand_ver) <= self._tier2_sort_key(cand_us)
-                    else cand_us
-                )
-            else:
-                chosen = cand_ver if cand_ver is not None else cand_us
-            if chosen is not None:
-                new_streak = 0
-
-        if chosen is None:
+        (slot,) = cur.execute(
+            "SELECT slot FROM scheduler_state WHERE id = 1"
+        ).fetchone()
+        chosen = self._choose(cur, start_time, slot)
+        if not chosen:
             return None
 
-        fetcher_id, attr_path, payload, _sort_time, _jitter, is_updatescript = chosen
+        fetcher_id, attr_path, payload, _, _ = chosen
         cur.execute(
-            """
-            UPDATE `queue` SET `is_dequeued` = 1
-            WHERE `fetcher_id` = ? AND `attr_path` = ?
-            """,
+            "UPDATE queue SET is_dequeued = 1 WHERE fetcher_id = ? AND attr_path = ?",
             (fetcher_id, attr_path),
         )
         cur.execute(
             """
-            INSERT INTO `log` (`attr_path`, `started`, `payload`, `is_updatescript`)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT DO UPDATE SET
-                `started` = excluded.`started`,
-                `finished` = NULL,
-                `exit_code` = NULL,
-                `payload` = excluded.`payload`,
-                `is_updatescript` = excluded.`is_updatescript`
+            INSERT INTO log (attr_path, started) VALUES (?, ?)
+            ON CONFLICT DO UPDATE SET started = excluded.started, finished = NULL, exit_code = NULL
             """,
-            (attr_path, start_time, payload, is_updatescript),
+            (attr_path, start_time),
         )
-        if new_streak != tier1_streak:
-            cur.execute(
-                "UPDATE `scheduler_state` SET `tier1_streak` = ? WHERE `id` = 1",
-                (new_streak,),
-            )
+        cur.execute(
+            """INSERT INTO dispatches (attr_path, dispatch_id, fetcher, payload)
+               SELECT ?, ?, name, ? FROM fetchers WHERE fetcher_id = ? RETURNING fetcher""",
+            (attr_path, dispatch_id, payload, fetcher_id),
+        )
+        (fetcher,) = cur.fetchone()
+        if fetcher != UPDATESCRIPT_FETCHER:
+            self._reset_changed_payload(cur, fetcher, attr_path, payload)
+        cur.execute("UPDATE scheduler_state SET slot = (slot + 1) % 10 WHERE id = 1")
         return attr_path, payload
+
+    @staticmethod
+    def _reset_changed_payload(
+        cur: sqlite3.Cursor, fetcher: str, attr_path: str, payload: str
+    ) -> None:
+        # A -> B -> A is a change. Retire the previous signature of this
+        # source only. Independent GitHub and Repology reports may coexist.
+        cur.execute(
+            """DELETE FROM payload_history
+               WHERE attr_path = ? AND fetcher = ? AND payload != ? RETURNING payload""",
+            (attr_path, fetcher, payload),
+        )
+        for (previous,) in cur.fetchall():
+            cur.execute(
+                """UPDATE queue SET is_attempted = 0, ready_at = 0
+                   WHERE attr_path = ? AND payload = ? AND is_updatescript = 0""",
+                (attr_path, previous),
+            )
 
     @_cursor_method(transaction=True)
     def finish(
-        self, cur: sqlite3.Cursor, attr_path: str, finish_time: int, exit_code: int
-    ) -> None:
-        """
-        Log the completion of a dequeued entry and update exact-signature
-        backoff state for non-updatescript payloads.
-        """
+        self, cur: sqlite3.Cursor, dispatch_id: str, finish_time: int, exit_code: int
+    ) -> bool:
+        """Consume a live dispatch exactly once, even if its queue file is gone."""
         cur.execute(
-            "SELECT `payload`, `is_updatescript` FROM `log` WHERE `attr_path` = ?",
-            (attr_path,),
+            """DELETE FROM dispatches WHERE dispatch_id = ?
+               RETURNING attr_path, payload, fetcher""",
+            (dispatch_id,),
         )
-        log_row: tuple[str | None, int | None] | None = cur.fetchone()
+        job = cur.fetchone()
+        if not job:
+            return False
+        attr_path, payload, fetcher = job
         cur.execute(
-            "UPDATE `log` SET `finished` = ?, `exit_code` = ? WHERE `attr_path` = ?",
+            "UPDATE log SET finished = ?, exit_code = ? WHERE attr_path = ?",
             (finish_time, exit_code, attr_path),
         )
-        if log_row is None:
-            return
-        payload, is_updatescript = log_row
-        if payload is None or is_updatescript != 0:
-            return
+        if fetcher == UPDATESCRIPT_FETCHER:
+            return True
 
-        if exit_code == 0:
-            fail_count = 0
-            next_retry_at = 0
-        else:
+        fail_count = next_retry_at = 0
+        if exit_code != 0:
             cur.execute(
-                """
-                SELECT `fail_count` FROM `payload_history`
-                WHERE `attr_path` = ? AND `payload` = ?
-                """,
+                "SELECT fail_count FROM payload_history WHERE attr_path = ? AND payload = ?",
                 (attr_path, payload),
             )
-            hist_row = cur.fetchone()
-            fail_count = (0 if hist_row is None else hist_row[0]) + 1
+            previous_failure = cur.fetchone()
+            fail_count = (previous_failure[0] if previous_failure else 0) + 1
             next_retry_at = finish_time + compute_backoff_seconds(fail_count)
-
         cur.execute(
             """
-            INSERT INTO `payload_history` (
-                `attr_path`,
-                `payload`,
-                `last_finished`,
-                `last_exit_code`,
-                `fail_count`,
-                `next_retry_at`
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT DO UPDATE SET
-                `last_finished` = excluded.`last_finished`,
-                `last_exit_code` = excluded.`last_exit_code`,
-                `fail_count` = excluded.`fail_count`,
-                `next_retry_at` = excluded.`next_retry_at`
+            INSERT OR REPLACE INTO payload_history (
+                attr_path, payload, fetcher, last_finished, last_exit_code, fail_count, next_retry_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (attr_path, payload, finish_time, exit_code, fail_count, next_retry_at),
+            (
+                attr_path,
+                payload,
+                fetcher,
+                finish_time,
+                exit_code,
+                fail_count,
+                next_retry_at,
+            ),
         )
         cur.execute(
-            """
-            UPDATE `queue`
-            SET
-                `is_attempted` = 1,
-                `next_retry_at` = ?,
-                `ready_at` = MAX(COALESCE(`last_started`, 0), ?)
-            WHERE `attr_path` = ? AND `payload` = ? AND `is_updatescript` = 0
-            """,
-            (next_retry_at, next_retry_at, attr_path, payload),
+            """UPDATE queue SET is_attempted = 1, ready_at = ?
+               WHERE attr_path = ? AND payload = ? AND is_updatescript = 0""",
+            (max(finish_time, next_retry_at), attr_path, payload),
         )
+        return True
 
 
 async def listen_for_workers(storage: Storage, socket_path: pathlib.Path) -> None:
@@ -906,37 +822,28 @@ async def listen_for_workers(storage: Storage, socket_path: pathlib.Path) -> Non
                 line = await reader.readline()
                 if line == b"":
                     break
-                now = int(time.time())
-                do_dequeue = False
-                if line == READY:
-                    do_dequeue = True
-                elif line.startswith(DONE):
-                    parts = line.split(b" ")
-                    attr_path = parts[1].decode()
-                    exit_code = int(parts[2])
-                    storage.finish(attr_path, now, exit_code)
-                    do_dequeue = True
-                else:
-                    print(f"Unexpected command from worker: {line!r}")
-                    break
-
-                if do_dequeue:
-                    entry = storage.dequeue(now)
-                    if entry:
-                        writer.write(
-                            b"".join(
-                                [
-                                    JOB,
-                                    entry[0].encode(),
-                                    b" ",
-                                    entry[1].encode(),
-                                    b"\n",
-                                ]
-                            )
-                        )
-                    else:
+                fields = line.split()
+                completed = None
+                match fields:
+                    case [b"READY2", request]:
+                        pass
+                    case [b"DONE2", previous, code, request] if code.isdigit():
+                        completed = previous.decode(), int(code)
+                    case _:
+                        # An old worker has no dispatch ID. Never let an
+                        # untagged completion finish a different assignment.
                         writer.write(NOJOBS)
-                    await writer.drain()
+                        await writer.drain()
+                        break
+
+                entry = storage.dequeue(int(time.time()), request.decode(), completed)
+                if entry:
+                    writer.write(
+                        JOB + entry[0].encode() + b" " + entry[1].encode() + b"\n"
+                    )
+                else:
+                    writer.write(NOJOBS)
+                await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()

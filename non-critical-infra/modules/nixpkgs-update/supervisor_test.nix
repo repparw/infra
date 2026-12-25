@@ -6,6 +6,7 @@ pkgs.runCommand "nixpkgs-update-supervisor-test"
     files = pkgs.lib.fileset.toSource {
       root = ./.;
       fileset = pkgs.lib.fileset.unions [
+        ./scheduler_replay.py
         ./supervisor.py
         ./supervisor_test.py
         ./metrics.py

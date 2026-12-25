@@ -18,10 +18,15 @@ function run-nixpkgs-update {
   if [ $exit_code -eq 124 ]; then
     echo "Update was interrupted because it was taking too long."
   fi
-  msg="DONE $attr_path $exit_code"
+  previous_id=$request_id
+  read -r request_id </proc/sys/kernel/random/uuid
+  msg="DONE2 $previous_id $exit_code $request_id"
 }
 
-msg=READY
+# Keep this ID across connection failures. A lost reply must return the
+# same job without applying the previous completion twice.
+read -r request_id </proc/sys/kernel/random/uuid
+msg="READY2 $request_id"
 while true; do
   response=$(echo "$msg" | socat -t5 UNIX-CONNECT:"$socket" - || true)
   case "$response" in
@@ -29,7 +34,8 @@ while true; do
     sleep 5
     ;;
   NOJOBS)
-    msg=READY
+    read -r request_id </proc/sys/kernel/random/uuid
+    msg="READY2 $request_id"
     sleep 60
     ;;
   JOB\ *)
