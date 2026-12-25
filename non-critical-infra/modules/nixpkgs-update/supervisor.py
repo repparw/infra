@@ -67,6 +67,11 @@ time before asking for jobs again (with a new READY2 request).
 When a worker receives JOB, it is expected to complete that job and
 then send a new DONE2 request to get the next job.
 
+During a rolling upgrade the original READY and DONE <attr_path> <exit_code>
+commands remain available. Untagged completions can only close untagged
+jobs and never supply versioned failure history. A hard link to the live
+socket at <worker_socket>.v2 advertises dispatch ID support to new workers.
+
 This code has a unit test suite in supervisor_test.py.
 """
 
@@ -126,7 +131,18 @@ IN_FLIGHT_EXCLUSION_SECONDS = 12 * 3600
 
 class Tier(Enum):
     FRESH = ("q.is_updatescript = 0 AND q.is_attempted = 0", "last_started")
-    POLL = ("q.is_updatescript = 1", "last_started")
+    # A poll shares the in-flight exclusion of every version for its attr.
+    # Check the whole attribute, even when another retry sorts ahead of it.
+    # Fresh inputs have ready_at = 0. A version in cooldown leaves the poll free.
+    POLL = (
+        """q.is_updatescript = 1 AND NOT EXISTS (
+            SELECT 1 FROM queue AS v
+            WHERE v.attr_path = q.attr_path AND v.is_updatescript = 0
+              AND v.is_current = 1 AND v.is_dequeued = 0 AND v.ready_at <= :now
+        )""",
+        "last_started",
+    )
+    ANY_POLL = ("q.is_updatescript = 1", "last_started")
     RETRY = (
         "q.is_updatescript = 0 AND q.is_attempted = 1 AND q.ready_at <= :now",
         "ready_at",
@@ -627,9 +643,7 @@ class Storage:
         )
 
     @staticmethod
-    def _pick(
-        cur: sqlite3.Cursor, start_time: int, tier: Tier, *, offset: int = 0
-    ) -> Candidate | None:
+    def _pick(cur: sqlite3.Cursor, start_time: int, tier: Tier) -> Candidate | None:
         # Use literal predicates so SQLite can match the partial indexes.
         predicate, order = tier.value
         cur.execute(
@@ -639,12 +653,11 @@ class Storage:
             WHERE q.is_current = 1 AND q.is_dequeued = 0 AND {predicate}
               AND (l.started IS NULL OR l.finished IS NOT NULL OR l.started < :cutoff)
             ORDER BY q.{order}, q.order_jitter, q.attr_path, q.fetcher_id
-            LIMIT 1 OFFSET :offset
+            LIMIT 1
             """,  # noqa: S608
             {
                 "cutoff": start_time - IN_FLIGHT_EXCLUSION_SECONDS,
                 "now": start_time,
-                "offset": offset,
             },
         )
         row = cur.fetchone()
@@ -656,12 +669,13 @@ class Storage:
         if slot in (4, 9):
             poll = self._pick(cur, now, Tier.POLL)
             if poll:
-                # Do not block the oldest retry for another 12 hours. Keep
-                # the poll slot if a different package is available.
-                retry = self._pick(cur, now, Tier.RETRY)
-                if retry and retry.attr_path == poll.attr_path:
-                    poll = self._pick(cur, now, Tier.POLL, offset=1) or retry
                 return poll
+            # When all waiting polls are blocked by versions, give a due
+            # retry the slot so the poll can run as soon as it finishes.
+            if self._pick(cur, now, Tier.ANY_POLL):
+                return self._pick(cur, now, Tier.RETRY) or self._pick(
+                    cur, now, Tier.FRESH
+                )
         if slot == 8:
             retry = self._pick(cur, now, Tier.RETRY)
             if retry:
@@ -674,40 +688,50 @@ class Storage:
         poll = self._pick(cur, now, Tier.POLL)
         if not retry or not poll:
             return retry or poll
-        # A poll must not jump ahead of its own eligible versioned retry
-        # just because the retry had a cooldown.
-        if retry.attr_path == poll.attr_path or retry.sort_key() <= poll.sort_key():
-            return retry
-        return poll
+        return retry if retry.sort_key() <= poll.sort_key() else poll
 
     @_cursor_method(transaction=True)
     def dequeue(
         self,
         cur: sqlite3.Cursor,
         start_time: int,
-        dispatch_id: str,
+        dispatch_id: str | None,
         completed: tuple[str, int] | None = None,
     ) -> tuple[str, str] | None:
         """Acknowledge the previous job and assign the next in one transaction."""
-        # The worker reuses its request ID when a reply is lost, including
-        # across a supervisor restart. Replay only a still-live assignment.
-        cur.execute(
-            """SELECT d.attr_path, d.payload, l.started FROM dispatches d
-               JOIN log l USING (attr_path) WHERE d.dispatch_id = ?""",
-            (dispatch_id,),
-        )
-        existing = cur.fetchone()
-        if existing:
-            if existing[2] < start_time - IN_FLIGHT_EXCLUSION_SECONDS:
-                return None
-            return existing[0], existing[1]
+        if dispatch_id is None:
+            # Legacy workers know only the attribute. Never allow a delayed
+            # DONE to finish a tagged assignment or infer a failed payload.
+            if completed is not None:
+                attr, code = completed
+                cur.execute(
+                    """UPDATE log SET finished = ?, exit_code = ?
+                       WHERE attr_path = ? AND finished IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM dispatches WHERE attr_path = ?)""",
+                    (start_time, code, attr, attr),
+                )
+                if not cur.rowcount:
+                    return None
+        else:
+            # The worker reuses its request ID when a reply is lost, including
+            # across a supervisor restart. Replay only a still-live assignment.
+            cur.execute(
+                """SELECT d.attr_path, d.payload, l.started FROM dispatches d
+                   JOIN log l USING (attr_path) WHERE d.dispatch_id = ?""",
+                (dispatch_id,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                if existing[2] < start_time - IN_FLIGHT_EXCLUSION_SECONDS:
+                    return None
+                return existing[0], existing[1]
 
-        if completed is not None:
-            previous_id, exit_code = completed
-            if not self.finish.__wrapped__(
-                self, cur, previous_id, start_time, exit_code
-            ):
-                return None
+            if completed is not None:
+                previous_id, exit_code = completed
+                if not self.finish.__wrapped__(
+                    self, cur, previous_id, start_time, exit_code
+                ):
+                    return None
 
         (slot,) = cur.execute(
             "SELECT slot FROM scheduler_state WHERE id = 1"
@@ -728,14 +752,15 @@ class Storage:
             """,
             (attr_path, start_time),
         )
-        cur.execute(
-            """INSERT INTO dispatches (attr_path, dispatch_id, fetcher, payload)
-               SELECT ?, ?, name, ? FROM fetchers WHERE fetcher_id = ? RETURNING fetcher""",
-            (attr_path, dispatch_id, payload, fetcher_id),
-        )
-        (fetcher,) = cur.fetchone()
-        if fetcher != UPDATESCRIPT_FETCHER:
-            self._reset_changed_payload(cur, fetcher, attr_path, payload)
+        if dispatch_id is not None:
+            cur.execute(
+                """INSERT INTO dispatches (attr_path, dispatch_id, fetcher, payload)
+                   SELECT ?, ?, name, ? FROM fetchers WHERE fetcher_id = ? RETURNING fetcher""",
+                (attr_path, dispatch_id, payload, fetcher_id),
+            )
+            (fetcher,) = cur.fetchone()
+            if fetcher != UPDATESCRIPT_FETCHER:
+                self._reset_changed_payload(cur, fetcher, attr_path, payload)
         cur.execute("UPDATE scheduler_state SET slot = (slot + 1) % 10 WHERE id = 1")
         return attr_path, payload
 
@@ -825,18 +850,22 @@ async def listen_for_workers(storage: Storage, socket_path: pathlib.Path) -> Non
                 fields = line.split()
                 completed = None
                 match fields:
+                    case [b"READY"]:
+                        dispatch_id = None
+                    case [b"DONE", attr, code] if code.isdigit():
+                        dispatch_id = None
+                        completed = attr.decode(), int(code)
                     case [b"READY2", request]:
-                        pass
+                        dispatch_id = request.decode()
                     case [b"DONE2", previous, code, request] if code.isdigit():
+                        dispatch_id = request.decode()
                         completed = previous.decode(), int(code)
                     case _:
-                        # An old worker has no dispatch ID. Never let an
-                        # untagged completion finish a different assignment.
                         writer.write(NOJOBS)
                         await writer.drain()
                         break
 
-                entry = storage.dequeue(int(time.time()), request.decode(), completed)
+                entry = storage.dequeue(int(time.time()), dispatch_id, completed)
                 if entry:
                     writer.write(
                         JOB + entry[0].encode() + b" " + entry[1].encode() + b"\n"
@@ -849,7 +878,15 @@ async def listen_for_workers(storage: Storage, socket_path: pathlib.Path) -> Non
             await writer.wait_closed()
 
     server = await asyncio.start_unix_server(worker_connected, socket_path)
-    await server.serve_forever()
+    # A rollback replaces the socket inode, invalidating the advertisement
+    # even if the previous supervisor was killed without cleaning up.
+    marker = socket_path.with_name(socket_path.name + ".v2")
+    marker.unlink(missing_ok=True)
+    marker.hardlink_to(socket_path)
+    try:
+        await server.serve_forever()
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 class FetcherDataWatcher:

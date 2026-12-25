@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -661,6 +662,45 @@ class StorageTestCase(unittest.TestCase):
         self.assertEqual(self.dequeue(due), ("other", "0 1"))
         self.assertEqual(self.dequeue(due), ("pkg", "1 2"))
 
+    def enqueue_due_retries(self):
+        for now, attr in [(10, "earlier"), (20, "shared")]:
+            self.storage.upsert_fetcher_run("repology", now, True)
+            self.storage.enqueue("repology", now, [(attr, "1 2")])
+            self.assertEqual(self.dequeue(now), (attr, "1 2"))
+            self.finish(attr, now + 1, 1)
+        self.storage.upsert_fetcher_run("repology", 30, True)
+        self.storage.enqueue("repology", 30, [("earlier", "1 2"), ("shared", "1 2")])
+        self.storage.upsert_fetcher_run("updatescript", 30, True)
+        return 10 * 86400 + 60
+
+    def test_poll_cannot_pass_a_non_head_retry(self):
+        due = self.enqueue_due_retries()
+        self.storage.enqueue("updatescript", 30, [("shared", "0 1")])
+        self.assertEqual(self.dequeue(due), ("earlier", "1 2"))
+        self.assertEqual(self.dequeue(due), ("shared", "1 2"))
+        self.assertIsNone(self.dequeue(due))
+        self.finish("shared", due + 1, 0)
+        self.assertEqual(self.dequeue(due + 1), ("shared", "0 1"))
+
+    def test_reserved_slots_skip_all_conflicting_polls(self):
+        due = self.enqueue_due_retries()
+        self.storage.enqueue("repology", 30, [("fresh", "1 3")])
+        self.storage.enqueue(
+            "updatescript",
+            30,
+            [(attr, "0 1") for attr in ("earlier", "shared", "fresh", "free", "later")],
+        )
+        self.execute("UPDATE queue SET last_started = 40 WHERE attr_path = 'free'")
+        self.execute("UPDATE queue SET last_started = 50 WHERE attr_path = 'later'")
+        for slot, attr in [(4, "free"), (9, "later")]:
+            self.execute("UPDATE scheduler_state SET slot = ?", (slot,))
+            self.assertEqual(self.dequeue(due), (attr, "0 1"))
+
+    def test_cooldown_does_not_block_poll_for_same_attr(self):
+        due = self.enqueue_due_retries()
+        self.storage.enqueue("updatescript", 30, [("shared", "0 1")])
+        self.assertEqual(self.dequeue(due - 40), ("shared", "0 1"))
+
     def test_due_retry_wins_over_poll_for_same_package(self):
         for run in (1, 2):
             self.storage.upsert_fetcher_run("repology", run, True)
@@ -1094,6 +1134,59 @@ class SupervisorTestCase(unittest.TestCase, UsesDatabase, UsesFetchers):
             )
         with self.supervisor():
             self.assertEqual(self.worker_request(b"READY2 three\n"), supervisor.NOJOBS)
+
+    def test_legacy_worker_during_upgrade(self):
+        self.fetchers_path.mkdir()
+        self.write_fetcher("github.100.txt", "pkg 1 2\n")
+        with self.supervisor():
+            self.assertTrue(self.socket_path.samefile(self.playground / "work.sock.v2"))
+            self.assertEqual(self.worker_request(b"READY\n"), b"JOB pkg 1 2\n")
+            self.write_fetcher("github.200.txt", "pkg 1 3\n")
+            self.sync()
+            self.assertEqual(self.worker_request(b"READY2 other\n"), supervisor.NOJOBS)
+        with self.supervisor():
+            self.assertEqual(self.worker_request(b"DONE pkg 1\n"), b"JOB pkg 1 3\n")
+            self.assertEqual(self.worker_request(b"DONE pkg 0\n"), supervisor.NOJOBS)
+            self.assertDBContents("SELECT exit_code FROM log", {(0,)})
+            self.assertDBContents("SELECT * FROM payload_history", set())
+
+    @unittest.skipUnless(shutil.which("socat"), "requires socat")
+    def test_bash_worker_negotiates_live_socket_only(self):
+        # Simulate rollback with a stale advertisement pointing at a
+        # different inode. Exercise the worker's actual socket transport.
+        self.fetchers_path.mkdir()
+        self.write_fetcher("github.100.txt", "old 1 2\n")
+        with self.supervisor():
+            marker = self.playground / "work.sock.v2"
+            marker.unlink()
+            marker.touch()
+            self.run_worker()
+            self.assertDBContents("SELECT attr_path, exit_code FROM log", {("old", 1)})
+            self.assertDBContents("SELECT * FROM payload_history", set())
+            marker.unlink()
+            marker.hardlink_to(self.socket_path)
+            self.write_fetcher("github.200.txt", "new 1 2\n")
+            self.sync()
+            self.run_worker()
+            self.assertDBContents(
+                "SELECT attr_path, fail_count FROM payload_history", {("new", 1)}
+            )
+
+    def run_worker(self):
+        worker = pathlib.Path(__file__).with_name("worker.bash").read_text()
+        worker = worker.replace(
+            "/run/nixpkgs-update-supervisor/work.sock", '"$PWD/work.sock"'
+        )
+        stub = """
+            set -eu
+            LOGS_DIRECTORY=$PWD WORKER_NAME=test XDG_CACHE_HOME=$PWD NIXPKGS_UPDATE_BIN=false
+            rotatelogs() { cat >&3; }
+            sleep() { if [[ $1 == 60 ]]; then exit 0; else exit 1; fi; }
+            exec 3>&2
+        """
+        subprocess.run(
+            ["bash", "-c", stub + worker], cwd=self.playground, check=True, timeout=10
+        )
 
     def test_replayed_completion_recovers_lost_reply_after_restart(self):
         self.fetchers_path.mkdir()
